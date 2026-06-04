@@ -1,0 +1,320 @@
+"""
+Electrostatic embedding QM/MM molecular dynamics interface using:
+- VeloxChem as the QM engine, and
+- GROMACS as the MM engine and MD driver.
+
+Added MPI support.
+
+Written by Dr David Carrasco de Busturia and Dr Dmitry Morozov.
+June 2026
+"""
+
+import numpy as np
+from typing import List, Tuple
+
+import mpi4py
+mpi4py.rc.initialize = False
+mpi4py.rc.finalize = False
+from mpi4py import MPI
+
+
+from veloxchem.molecule import Molecule
+from veloxchem.molecularbasis import MolecularBasis
+from veloxchem.scfrestdriver import ScfRestrictedDriver
+from veloxchem.scfunrestdriver import ScfUnrestrictedDriver
+from veloxchem.scfgradientdriver import ScfGradientDriver
+from veloxchem.oneeints import compute_electric_field_values
+from veloxchem.veloxchemlib import bohr_in_angstrom, mpi_master
+
+
+# User Settings
+# QM functional (e.g., "b3lyp", "pbe0", etc.)
+xcfun = "hf"
+
+# QM basis set label
+basis_set = "sto-3g"
+
+# SCF settings
+max_iter = 100
+conv_thresh = 1.0e-6 # the default in vlx
+
+# Global state used by the GROMACS-Python QM/MM interface.
+# GROMACS calls the functions below every MD step.
+_state = {
+    "positions_nm": None,  # full-system coordinates in nm (from GROMACS)
+    "positions_ang": None, # same coordinates in Angstrom (for convenience)
+    "charges": None,       # MM point charges (e)
+    "box": None,           # periodic box (nm)
+    "atom_numbers": [],    # atomic numbers for all atoms
+    "qm_indices": [],      # global atom indices in QM region
+    "mm_indices": [],      # global atom indices used as MM point charges
+    "link_indices": [],    # link atom metadata (provided by GROMACS)
+    "qm_charge": 0,        # total QM charge
+    "qm_multiplicity": 1,  # total QM spin multiplicity
+    "scf_drv": None,       # VeloxChem SCF driver object
+    "step": 0,             # MD step counter (for optional logging/debug)
+}
+
+# Unit conversions
+ANGSTROM_PER_NM = 10.0
+BOHR_IN_ANGSTROM = bohr_in_angstrom()
+BOHR_TO_NM = BOHR_IN_ANGSTROM * 0.1
+HARTREE_TO_KJMOL = 2625.499639
+FORCE_CONV = HARTREE_TO_KJMOL / BOHR_TO_NM  # (hartree/bohr) -> (kJ/mol/nm)
+
+
+def _build_qm_molecule() -> Molecule:
+    """
+    Build a VeloxChem Molecule containing only QM atoms.
+
+    GROMACS passes coordinates for the full system. We subset by qm_indices and
+    set the QM total charge/multiplicity requested in grompp.mdp.
+    """
+    qm_indices = _state["qm_indices"]
+    qm_coords_ang = _state["positions_ang"][qm_indices]
+    qm_atom_numbers = [_state["atom_numbers"][i] for i in qm_indices]
+
+    mol = Molecule(qm_atom_numbers, qm_coords_ang, "angstrom")
+    mol.set_charge(int(_state["qm_charge"]))
+    mol.set_multiplicity(int(_state["qm_multiplicity"]))
+
+    return mol
+
+
+def _build_mm_point_charges() -> np.ndarray | None:
+    """
+    Build point-charge array expected by VeloxChem SCF driver.
+
+    Shape is (6, N):
+    - rows 0:3 = x,y,z in bohr
+    - row 3 = charge
+    - rows 4,5 reserved (vdW params), left as zero here
+    """
+    mm_indices = _state["mm_indices"]
+    if len(mm_indices) == 0:
+        return None
+
+    mm_coords_bohr = _state["positions_ang"][mm_indices] / BOHR_IN_ANGSTROM
+    mm_charges = _state["charges"][mm_indices]
+
+    point_charges = np.zeros((6, len(mm_indices)), dtype=float)
+    point_charges[0:3, :] = mm_coords_bohr.T
+    point_charges[3, :] = mm_charges
+
+    return point_charges
+
+
+def _get_total_density(scf_results: dict) -> np.ndarray:
+    """
+    Extract total AO density matrix from VeloxChem SCF results.
+    """
+    if "D_alpha" in scf_results and "D_beta" in scf_results:
+        return np.asarray(scf_results["D_alpha"] + scf_results["D_beta"], dtype=float)
+
+    if "D" in scf_results:
+        return np.asarray(scf_results["D"], dtype=float)
+
+    raise RuntimeError("Unable to extract SCF density matrix from VeloxChem results.")
+
+
+def _compute_mm_forces_au(mol: Molecule, basis, density_matrix: np.ndarray) -> np.ndarray:
+    """
+    Compute forces on MM point charges (hartree/bohr).
+
+    Total MM force = electronic field contribution + QM nuclear Coulomb contribution.
+    """
+    mm_indices = _state["mm_indices"]
+    nmm = len(mm_indices)
+    if nmm == 0:
+        return np.zeros((0, 3), dtype=float)
+
+    mm_charges = _state["charges"][mm_indices]
+    mm_coords_bohr = _state["positions_ang"][mm_indices] / BOHR_IN_ANGSTROM
+
+    # Electronic field from QM electron density at MM sites,
+    # Force on each MM charge q:
+    # F_i,elec = q_i * E_elec(r_i)
+    # This function provides E_elec from the QM density matrix only.
+    efield_elec = compute_electric_field_values(
+        mol,
+        basis,
+        np.ascontiguousarray(mm_coords_bohr, dtype=float),
+        np.ascontiguousarray(density_matrix, dtype=float),
+    )
+    forces_elec = mm_charges[:, None] * np.asarray(efield_elec, dtype=float)
+
+    # Nuclear field from QM nuclei at MM sites:
+    # E_nuc(r_i) = sum_A Z_A * (r_i - R_A) / |r_i - R_A|^3
+    # F_i,nuc = q_i * E_nuc(r_i)
+    qm_indices = _state["qm_indices"]
+    qm_coords_bohr = _state["positions_ang"][qm_indices] / BOHR_IN_ANGSTROM
+    qm_nuc_charges = np.asarray([_state["atom_numbers"][i] for i in qm_indices], dtype=float)
+
+    dr = mm_coords_bohr[:, None, :] - qm_coords_bohr[None, :, :]
+    r2 = np.einsum("mqi,mqi->mq", dr, dr)
+    inv_r3 = np.zeros_like(r2)
+    np.divide(1.0, np.sqrt(r2) * r2, out=inv_r3, where=r2 > 1.0e-20)
+    efield_nuc = np.einsum("q,mq,mqi->mi", qm_nuc_charges, inv_r3, dr)
+    forces_nuc = mm_charges[:, None] * efield_nuc
+
+    # Total MM force from electrostatic embedding:
+    # F_i^MM = F_i,elec + F_i,nuc
+    return forces_elec + forces_nuc
+
+
+def init_qm_calculator(positions: List[List[float]],
+                       point_charges: List[float],
+                       qm_indices: List[int],
+                       mm_indices: List[int],
+                       link_indices: List[Tuple[int, int, int]],
+                       qm_charge: int,
+                       qm_multiplicity: int,
+                       pbc: int,
+                       box: List[List[float]],
+                       atom_numbers: List[int],
+                       mpicomm: int = -1,
+                       mpimultisimcomm: int = -1) -> None:
+    """
+    Called once by GROMACS at startup.
+
+    We store initial system data and construct/configure VeloxChem SCF driver.
+    """
+    _state["positions_nm"] = np.asarray(positions, dtype=float)
+    _state["positions_ang"] = _state["positions_nm"] * ANGSTROM_PER_NM
+    _state["charges"] = np.asarray(point_charges, dtype=float)
+    _state["box"] = np.asarray(box, dtype=float)
+    _state["atom_numbers"] = list(atom_numbers)
+    _state["qm_indices"] = list(qm_indices)
+    _state["mm_indices"] = list(mm_indices)
+    _state["link_indices"] = list(link_indices)
+    _state["qm_charge"] = int(qm_charge)
+    _state["qm_multiplicity"] = int(qm_multiplicity)
+
+    # Choose RHF vs UHF automatically from multiplicity/parity.
+    qm_electrons = sum(_state["atom_numbers"][i] for i in _state["qm_indices"]) - _state["qm_charge"]
+    use_restricted = (_state["qm_multiplicity"] == 1 and qm_electrons % 2 == 0)
+
+    if mpicomm != -1: # if there is MPI
+        # GROMACS passed an MPI communicator
+        comm = MPI.Comm.f2py(mpicomm)
+        _state["scf_drv"] = ScfRestrictedDriver(comm=comm) if use_restricted else ScfUnrestrictedDriver(comm=comm)
+
+    else: # there is No MPI:
+        # No communicator passed: initialize MPI only if needed
+        if not MPI.Is_initialized():
+            MPI.Init()
+        _state["scf_drv"] = ScfRestrictedDriver() if use_restricted else ScfUnrestrictedDriver()
+
+    _state["scf_drv"].xcfun = xcfun
+    _state["scf_drv"].max_iter = max_iter
+    _state["scf_drv"].conv_thresh = conv_thresh
+    # _state["scf_drv"].ostream.mute() # comment if you want output
+
+    print(
+        f"[init_qm_calculator] natoms={len(positions)}, qm={len(qm_indices)}, mm={len(mm_indices)}, "
+        f"links={len(link_indices)}, qm_charge={qm_charge}, mult={qm_multiplicity}, "
+        f"driver={'RHF' if use_restricted else 'UHF'}, pbc={pbc}, mpicomm={mpicomm}, "
+        f"mpimultisimcomm={mpimultisimcomm}"
+    )
+
+
+def update_calculator(positions: List[List[float]],
+                      point_charges: List[float],
+                      box: List[List[float]]) -> None:
+    """
+    Called every step before energy/force evaluation.
+    Updates geometry, charges, and box from current MD state.
+    """
+    _state["positions_nm"] = np.asarray(positions, dtype=float)
+    _state["positions_ang"] = _state["positions_nm"] * ANGSTROM_PER_NM
+    _state["charges"] = np.asarray(point_charges, dtype=float)
+    _state["box"] = np.asarray(box, dtype=float)
+
+
+def calculate_energy_and_forces():
+    """
+    Called by GROMACS every QM/MM step.
+
+    Returns:
+    - total QM/MM energy contribution in kJ/mol
+    - full-system force array (kJ/mol/nm), with non-QM/MM atoms left as zeros
+    """
+    mol = _build_qm_molecule()
+
+    # Basis set
+    basis = MolecularBasis.read(mol, basis_set, ostream=None)
+
+    # Include MM point charges in the QM Hamiltonian.
+    _state["scf_drv"].point_charges = _build_mm_point_charges()
+
+    # Run SCF for current MD geometry.
+    _state["scf_drv"].compute(mol, basis)
+    if not _state["scf_drv"].is_converged:
+        raise RuntimeError("VeloxChem SCF did not converge.")
+
+    # VeloxChem stores full scf_results only on MPI master rank.
+    # Broadcast required quantities, so all ranks can proceed safely.
+    comm = _state["scf_drv"].comm
+    root = mpi_master()
+
+    if _state["scf_drv"].rank == root:
+        energy_hartree = float(_state["scf_drv"].scf_energy)
+        density_matrix = _get_total_density(_state["scf_drv"].scf_results)
+    else:
+        energy_hartree = None
+        density_matrix = None
+
+    energy_hartree = comm.bcast(energy_hartree, root=root)
+    density_matrix = comm.bcast(density_matrix, root=root)
+
+    # QM nuclear gradients from analytic SCF gradient driver:
+    # grad_A = dE_tot/dR_A
+    grad_drv = ScfGradientDriver(_state["scf_drv"])
+    # grad_drv.ostream.mute() # Uncomment this line if you do not want SCF output each step
+    grad_drv.compute(mol, basis, _state["scf_drv"].scf_results)
+    grad_qm = np.asarray(grad_drv.get_gradient(), dtype=float)
+
+    # MM point-charge forces computed from embedding fields:
+    #  F_i^MM = q_i * (E_elec(r_i) + E_nuc(r_i))
+    forces_mm_au = _compute_mm_forces_au(mol, basis, density_matrix)
+
+    # Gradients are dE/dR; forces are -dE/dR
+    # Convert gradients to forces: F_A^QM = -dE_tot/dR_A
+    forces_qm_au = -grad_qm
+
+    # Assemble full-system forces.
+    forces = np.zeros((len(_state["positions_nm"]), 3), dtype=float)
+
+    # Unit conversion:
+    # hartree/bohr -> kJ/mol/nm
+    forces_qm = forces_qm_au * FORCE_CONV
+    forces_mm = forces_mm_au * FORCE_CONV
+
+    # Scatter local QM/MM arrays to global atom indexing expected by GROMACS
+    for local_idx, global_idx in enumerate(_state["qm_indices"]):
+        forces[global_idx] = forces_qm[local_idx]
+
+    for local_idx, global_idx in enumerate(_state["mm_indices"]):
+        forces[global_idx] = forces_mm[local_idx]
+
+    _state["step"] += 1
+
+    # Energy conversion:
+    # hartree -> kJ/mol
+    return energy_hartree * HARTREE_TO_KJMOL, forces.tolist()
+
+
+def finalize_qm_calculator():
+    """
+    Optional cleanup hook called by GROMACS at the end.
+    """
+    _state["positions_nm"] = None
+    _state["positions_ang"] = None
+    _state["charges"] = None
+    _state["box"] = None
+    _state["atom_numbers"] = []
+    _state["qm_indices"] = []
+    _state["mm_indices"] = []
+    _state["link_indices"] = []
+    _state["scf_drv"] = None
+
