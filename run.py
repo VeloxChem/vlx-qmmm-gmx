@@ -44,7 +44,7 @@ from veloxchem.scfrestdriver import ScfRestrictedDriver
 from veloxchem.scfunrestdriver import ScfUnrestrictedDriver
 from veloxchem.scfgradientdriver import ScfGradientDriver
 from veloxchem.oneeints import compute_electric_field_values
-from veloxchem.veloxchemlib import bohr_in_angstrom, mpi_master
+from veloxchem.veloxchemlib import bohr_in_angstrom, mpi_master, hartree_in_kjpermol
 
 
 # User Settings
@@ -80,7 +80,7 @@ _state = {
 ANGSTROM_PER_NM = 10.0
 BOHR_IN_ANGSTROM = bohr_in_angstrom()
 BOHR_TO_NM = BOHR_IN_ANGSTROM * 0.1
-HARTREE_TO_KJMOL = 2625.499639
+HARTREE_TO_KJMOL = hartree_in_kjpermol()
 FORCE_CONV = HARTREE_TO_KJMOL / BOHR_TO_NM  # (hartree/bohr) -> (kJ/mol/nm)
 
 
