@@ -38,7 +38,6 @@ mpi4py.rc.initialize = False
 mpi4py.rc.finalize = False
 from mpi4py import MPI
 
-
 from veloxchem.molecule import Molecule
 from veloxchem.molecularbasis import MolecularBasis
 from veloxchem.scfrestdriver import ScfRestrictedDriver
@@ -49,15 +48,16 @@ from veloxchem.veloxchemlib import bohr_in_angstrom, mpi_master
 
 
 # User Settings
-# QM functional (e.g., "b3lyp", "pbe0", etc.)
-xcfun = "hf"
-
-# QM basis set label
+# QM density functional (e.g., "b3lyp", "pbe0", etc., or None for Hartree-Fock)
+xcfun = None
+# QM basis set name
 basis_set = "sto-3g"
-
+# QM filename for checkpointing/restarting
+filename = "vlx_qmmm_gmx"
 # SCF settings
-max_iter = 100
-conv_thresh = 1.0e-6 # the default in vlx
+scf_max_iter = 100
+scf_conv_thresh = 1.0e-6 # the default in vlx
+scf_restart = True
 
 # Global state used by the GROMACS-Python QM/MM interface.
 # GROMACS calls the functions below every MD step.
@@ -95,11 +95,11 @@ def _build_qm_molecule() -> Molecule:
     qm_coords_ang = _state["positions_ang"][qm_indices]
     qm_atom_numbers = [_state["atom_numbers"][i] for i in qm_indices]
 
-    mol = Molecule(qm_atom_numbers, qm_coords_ang, "angstrom")
-    mol.set_charge(int(_state["qm_charge"]))
-    mol.set_multiplicity(int(_state["qm_multiplicity"]))
+    molecule = Molecule(qm_atom_numbers, qm_coords_ang, "angstrom")
+    molecule.set_charge(int(_state["qm_charge"]))
+    molecule.set_multiplicity(int(_state["qm_multiplicity"]))
 
-    return mol
+    return molecule
 
 
 def _build_mm_point_charges() -> np.ndarray | None:
@@ -138,7 +138,7 @@ def _get_total_density(scf_results: dict) -> np.ndarray:
     raise RuntimeError("Unable to extract SCF density matrix from VeloxChem results.")
 
 
-def _compute_mm_forces_au(mol: Molecule, basis, density_matrix: np.ndarray) -> np.ndarray:
+def _compute_mm_forces_au(molecule: Molecule, basis, density_matrix: np.ndarray) -> np.ndarray:
     """
     Compute forces on MM point charges (hartree/bohr).
 
@@ -157,7 +157,7 @@ def _compute_mm_forces_au(mol: Molecule, basis, density_matrix: np.ndarray) -> n
     # F_i,elec = q_i * E_elec(r_i)
     # This function provides E_elec from the QM density matrix only.
     efield_elec = compute_electric_field_values(
-        mol,
+        molecule,
         basis,
         np.ascontiguousarray(mm_coords_bohr, dtype=float),
         np.ascontiguousarray(density_matrix, dtype=float),
@@ -170,7 +170,7 @@ def _compute_mm_forces_au(mol: Molecule, basis, density_matrix: np.ndarray) -> n
     qm_indices = _state["qm_indices"]
     qm_coords_bohr = _state["positions_ang"][qm_indices] / BOHR_IN_ANGSTROM
     # Use effective nuclear charges (necessary for ECP)
-    qm_nuc_charges = np.asarray(mol.get_effective_nuclear_charges(basis), dtype=float)
+    qm_nuc_charges = np.asarray(molecule.get_effective_nuclear_charges(basis), dtype=float)
 
     dr = mm_coords_bohr[:, None, :] - qm_coords_bohr[None, :, :]
     r2 = np.einsum("mqi,mqi->mq", dr, dr)
@@ -227,11 +227,6 @@ def init_qm_calculator(positions: List[List[float]],
             MPI.Init()
         _state["scf_drv"] = ScfRestrictedDriver() if use_restricted else ScfUnrestrictedDriver()
 
-    _state["scf_drv"].xcfun = xcfun
-    _state["scf_drv"].max_iter = max_iter
-    _state["scf_drv"].conv_thresh = conv_thresh
-    # _state["scf_drv"].ostream.mute() # comment if you want output
-
     print(
         f"[init_qm_calculator] natoms={len(positions)}, qm={len(qm_indices)}, mm={len(mm_indices)}, "
         f"links={len(link_indices)}, qm_charge={qm_charge}, mult={qm_multiplicity}, "
@@ -261,16 +256,26 @@ def calculate_energy_and_forces():
     - total QM/MM energy contribution in kJ/mol
     - full-system force array (kJ/mol/nm), with non-QM/MM atoms left as zeros
     """
-    mol = _build_qm_molecule()
+    # uncomment if you do not want veloxchem output
+    # _state["scf_drv"].ostream.mute()
+
+    # Molecule
+    molecule = _build_qm_molecule()
 
     # Basis set
-    basis = MolecularBasis.read(mol, basis_set, ostream=None)
+    basis = MolecularBasis.read(molecule, basis_set, ostream=_state["scf_drv"].ostream)
+
+    _state["scf_drv"].xcfun = xcfun
+    _state["scf_drv"].max_iter = scf_max_iter
+    _state["scf_drv"].conv_thresh = scf_conv_thresh
+    _state["scf_drv"].restart = scf_restart
+    _state["scf_drv"].filename = filename
 
     # Include MM point charges in the QM Hamiltonian.
     _state["scf_drv"].point_charges = _build_mm_point_charges()
 
     # Run SCF for current MD geometry.
-    _state["scf_drv"].compute(mol, basis)
+    _state["scf_drv"].compute(molecule, basis)
     if not _state["scf_drv"].is_converged:
         raise RuntimeError("VeloxChem SCF did not converge.")
 
@@ -293,12 +298,12 @@ def calculate_energy_and_forces():
     # grad_A = dE_tot/dR_A
     grad_drv = ScfGradientDriver(_state["scf_drv"])
     # grad_drv.ostream.mute() # Uncomment this line if you do not want SCF output each step
-    grad_drv.compute(mol, basis, _state["scf_drv"].scf_results)
+    grad_drv.compute(molecule, basis, _state["scf_drv"].scf_results)
     grad_qm = np.asarray(grad_drv.get_gradient(), dtype=float)
 
     # MM point-charge forces computed from embedding fields:
     #  F_i^MM = q_i * (E_elec(r_i) + E_nuc(r_i))
-    forces_mm_au = _compute_mm_forces_au(mol, basis, density_matrix)
+    forces_mm_au = _compute_mm_forces_au(molecule, basis, density_matrix)
 
     # Gradients are dE/dR; forces are -dE/dR
     # Convert gradients to forces: F_A^QM = -dE_tot/dR_A
