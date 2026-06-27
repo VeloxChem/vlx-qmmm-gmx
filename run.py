@@ -30,6 +30,7 @@
 #  LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
 #  OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import sys
 import numpy as np
 from typing import List, Tuple
 
@@ -221,27 +222,42 @@ def init_qm_calculator(positions: List[List[float]],
     _state["qm_charge"] = int(qm_charge)
     _state["qm_multiplicity"] = int(qm_multiplicity)
 
+    if pbc:
+        raise RuntimeError("VeloxChem does not yet support periodic boundary condition.")
+
     # Choose RHF vs UHF automatically from multiplicity/parity.
     qm_electrons = sum(_state["atom_numbers"][i] for i in _state["qm_indices"]) - _state["qm_charge"]
     use_restricted = (_state["qm_multiplicity"] == 1 and qm_electrons % 2 == 0)
 
-    if mpicomm != -1: # if there is MPI
+    if mpicomm != -1:
         # GROMACS passed an MPI communicator
         comm = MPI.Comm.f2py(mpicomm)
-        _state["scf_drv"] = ScfRestrictedDriver(comm=comm) if use_restricted else ScfUnrestrictedDriver(comm=comm)
-
-    else: # there is No MPI:
-        # No communicator passed: initialize MPI only if needed
+    else:
+        # No MPI communicator passed: initialize MPI as needed
         if not MPI.Is_initialized():
             MPI.Init()
-        _state["scf_drv"] = ScfRestrictedDriver() if use_restricted else ScfUnrestrictedDriver()
+        comm = MPI.COMM_WORLD
 
-    print(
-        f"[init_qm_calculator] natoms={len(positions)}, qm={len(qm_indices)}, mm={len(mm_indices)}, "
-        f"links={len(link_indices)}, qm_charge={qm_charge}, mult={qm_multiplicity}, "
-        f"driver={'RHF' if use_restricted else 'UHF'}, pbc={pbc}, mpicomm={mpicomm}, "
-        f"mpimultisimcomm={mpimultisimcomm}"
-    )
+    if use_restricted:
+        _state["scf_drv"] = ScfRestrictedDriver(comm=comm)
+    else:
+        _state["scf_drv"] = ScfUnrestrictedDriver(comm=comm)
+
+    init_info = "[init_qm_calculator] "
+    init_info += f"natoms={len(positions)}, "
+    init_info += f"qm={len(qm_indices)}, "
+    init_info += f"mm={len(mm_indices)}, "
+    init_info += f"links={len(link_indices)}, "
+    init_info += f"qm_charge={qm_charge}, "
+    init_info += f"mult={qm_multiplicity}, "
+    init_info += f"scf_type={'restricted' if use_restricted else 'unrestricted'}, "
+    init_info += f"pbc={pbc}, "
+    init_info += f"mpicomm={mpicomm}, "
+    init_info += f"mpimultisimcomm={mpimultisimcomm}"
+
+    if _state["scf_drv"].rank == mpi_master():
+        print(f"{init_info}\n")
+        sys.stdout.flush()
 
 
 def update_calculator(positions: List[List[float]],
@@ -291,9 +307,8 @@ def calculate_energy_and_forces():
     # VeloxChem stores full scf_results only on MPI master rank.
     # Broadcast required quantities, so all ranks can proceed safely.
     comm = _state["scf_drv"].comm
-    root = mpi_master()
 
-    if _state["scf_drv"].rank == root:
+    if _state["scf_drv"].rank == mpi_master():
         scf_results = _state["scf_drv"].scf_results
         energy_hartree = scf_results["scf_energy"]
         density_matrix = scf_results["D_alpha"] + scf_results["D_beta"]
@@ -301,8 +316,8 @@ def calculate_energy_and_forces():
         energy_hartree = None
         density_matrix = None
 
-    energy_hartree = comm.bcast(energy_hartree, root=root)
-    density_matrix = comm.bcast(density_matrix, root=root)
+    energy_hartree = comm.bcast(energy_hartree, root=mpi_master())
+    density_matrix = comm.bcast(density_matrix, root=mpi_master())
 
     # QM nuclear gradients from analytic SCF gradient driver:
     # grad_A = dE_tot/dR_A
