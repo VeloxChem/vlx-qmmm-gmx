@@ -125,19 +125,6 @@ def _build_mm_point_charges() -> np.ndarray | None:
     return point_charges
 
 
-def _get_total_density(scf_results: dict) -> np.ndarray:
-    """
-    Extract total AO density matrix from VeloxChem SCF results.
-    """
-    if "D_alpha" in scf_results and "D_beta" in scf_results:
-        return np.asarray(scf_results["D_alpha"] + scf_results["D_beta"], dtype=float)
-
-    if "D" in scf_results:
-        return np.asarray(scf_results["D"], dtype=float)
-
-    raise RuntimeError("Unable to extract SCF density matrix from VeloxChem results.")
-
-
 def _compute_mm_forces_au(molecule: Molecule, basis, density_matrix: np.ndarray) -> np.ndarray:
     """
     Compute forces on MM point charges (hartree/bohr).
@@ -162,7 +149,7 @@ def _compute_mm_forces_au(molecule: Molecule, basis, density_matrix: np.ndarray)
         np.ascontiguousarray(mm_coords_bohr, dtype=float),
         np.ascontiguousarray(density_matrix, dtype=float),
     )
-    forces_elec = mm_charges[:, None] * np.asarray(efield_elec, dtype=float)
+    forces_elec = mm_charges[:, None] * efield_elec
 
     # Nuclear field from QM nuclei at MM sites:
     # E_nuc(r_i) = sum_A Z_A * (r_i - R_A) / |r_i - R_A|^3
@@ -285,8 +272,9 @@ def calculate_energy_and_forces():
     root = mpi_master()
 
     if _state["scf_drv"].rank == root:
-        energy_hartree = float(_state["scf_drv"].scf_energy)
-        density_matrix = _get_total_density(_state["scf_drv"].scf_results)
+        scf_results = _state["scf_drv"].scf_results
+        energy_hartree = scf_results["scf_energy"]
+        density_matrix = scf_results["D_alpha"] + scf_results["D_beta"]
     else:
         energy_hartree = None
         density_matrix = None
@@ -299,7 +287,7 @@ def calculate_energy_and_forces():
     grad_drv = ScfGradientDriver(_state["scf_drv"])
     # grad_drv.ostream.mute() # Uncomment this line if you do not want SCF output each step
     grad_drv.compute(molecule, basis, _state["scf_drv"].scf_results)
-    grad_qm = np.asarray(grad_drv.get_gradient(), dtype=float)
+    grad_qm = grad_drv.get_gradient()
 
     # MM point-charge forces computed from embedding fields:
     #  F_i^MM = q_i * (E_elec(r_i) + E_nuc(r_i))
