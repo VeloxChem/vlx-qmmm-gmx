@@ -177,11 +177,13 @@ def _compute_mm_forces_au(molecule: Molecule, basis, density_matrix: np.ndarray)
     # Use effective nuclear charges (necessary for ECP)
     qm_nuc_charges = np.asarray(molecule.get_effective_nuclear_charges(basis), dtype=float)
 
-    dr = mm_coords_bohr[:, None, :] - qm_coords_bohr[None, :, :]
-    r2 = np.einsum("mqi,mqi->mq", dr, dr)
-    inv_r3 = np.zeros_like(r2)
-    np.divide(1.0, np.sqrt(r2) * r2, out=inv_r3, where=r2 > 1.0e-20)
-    efield_nuc = np.einsum("q,mq,mqi->mi", qm_nuc_charges, inv_r3, dr)
+    efield_nuc = np.zeros((n_mm, 3), dtype=float)
+    for idx in range(len(qm_nuc_charges)):
+        rvec = mm_coords_bohr - qm_coords_bohr[idx]
+        r2 = np.sum(rvec * rvec, axis=1)
+        inv_r3 = np.zeros_like(r2)
+        np.divide(1.0, np.sqrt(r2) * r2, out=inv_r3, where=(r2 > 1.0e-20))
+        efield_nuc += qm_nuc_charges[idx] * inv_r3[:, None] * rvec
     forces_nuc = mm_charges[:, None] * efield_nuc
 
     # Total MM force from electrostatic embedding:
