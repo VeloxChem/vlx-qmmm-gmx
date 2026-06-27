@@ -111,16 +111,22 @@ def _build_mm_point_charges() -> np.ndarray | None:
     - row 3 = charge
     - rows 4,5 reserved (vdW params), left as zero here
     """
-    mm_indices = _state["mm_indices"]
-    if len(mm_indices) == 0:
+    mm_indices = np.asarray(_state["mm_indices"], dtype=int)
+    if mm_indices.size == 0:
         return None
 
-    mm_coords_bohr = _state["positions_ang"][mm_indices] / BOHR_IN_ANGSTROM
     mm_charges = _state["charges"][mm_indices]
+    nonzero_charge_mask = (mm_charges != 0.0)
+    if not np.any(nonzero_charge_mask):
+        return None
 
-    point_charges = np.zeros((6, len(mm_indices)), dtype=float)
+    nonzero_charge_mm_indices = mm_indices[nonzero_charge_mask]
+    nonzero_mm_charges = mm_charges[nonzero_charge_mask]
+    mm_coords_bohr = _state["positions_ang"][nonzero_charge_mm_indices] / BOHR_IN_ANGSTROM
+
+    point_charges = np.zeros((6, nonzero_charge_mm_indices.size), dtype=float)
     point_charges[0:3, :] = mm_coords_bohr.T
-    point_charges[3, :] = mm_charges
+    point_charges[3, :] = nonzero_mm_charges
 
     return point_charges
 
