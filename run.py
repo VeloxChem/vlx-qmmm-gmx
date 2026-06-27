@@ -169,7 +169,7 @@ def _compute_mm_forces_au(molecule: Molecule, basis, density_matrix: np.ndarray)
 
     forces_elec = mm_charges[:, None] * efield_elec
 
-    # Nuclear field from QM nuclei at MM sites:
+    # Nuclear field from QM nuclei at MM sites (parallelized over MM sites):
     # E_nuc(r_i) = sum_A Z_A * (r_i - R_A) / |r_i - R_A|^3
     # F_i,nuc = q_i * E_nuc(r_i)
     qm_indices = _state["qm_indices"]
@@ -177,13 +177,15 @@ def _compute_mm_forces_au(molecule: Molecule, basis, density_matrix: np.ndarray)
     # Use effective nuclear charges (necessary for ECP)
     qm_nuc_charges = np.asarray(molecule.get_effective_nuclear_charges(basis), dtype=float)
 
-    efield_nuc = np.zeros((n_mm, 3), dtype=float)
+    efield_nuc_local = np.zeros((counts_n_mm[rank], 3), dtype=float)
     for idx in range(len(qm_nuc_charges)):
-        rvec = mm_coords_bohr - qm_coords_bohr[idx]
+        rvec = local_mm_coords_bohr - qm_coords_bohr[idx]
         r2 = np.sum(rvec * rvec, axis=1)
         inv_r3 = np.zeros_like(r2)
         np.divide(1.0, np.sqrt(r2) * r2, out=inv_r3, where=(r2 > 1.0e-20))
-        efield_nuc += qm_nuc_charges[idx] * inv_r3[:, None] * rvec
+        efield_nuc_local += qm_nuc_charges[idx] * inv_r3[:, None] * rvec
+
+    efield_nuc = np.concatenate(comm.allgather(efield_nuc_local), axis=0)
     forces_nuc = mm_charges[:, None] * efield_nuc
 
     # Total MM force from electrostatic embedding:
