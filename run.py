@@ -70,9 +70,9 @@ _state = {
     "qm_indices": [],      # global atom indices in QM region
     "mm_indices": [],      # global atom indices used as MM point charges
     "link_indices": [],    # link atom metadata (provided by GROMACS)
-    "qm_charge": 0,        # total QM charge
-    "qm_multiplicity": 1,  # total QM spin multiplicity
-    "scf_drv": None,       # VeloxChem SCF driver object
+    "qm_charge": 0,        # QM net charge
+    "qm_multiplicity": 1,  # QM spin multiplicity
+    "scf_drv": None,       # VeloxChem SCF driver
     "step": 0,             # MD step counter (for optional logging/debug)
 }
 
@@ -136,25 +136,37 @@ def _compute_mm_forces_au(molecule: Molecule, basis, density_matrix: np.ndarray)
     Compute forces on MM point charges (hartree/bohr).
 
     Total MM force = electronic field contribution + QM nuclear Coulomb contribution.
+
+    The electronic field computation is parallelized over MM sites across MPI ranks.
     """
     mm_indices = _state["mm_indices"]
-    nmm = len(mm_indices)
-    if nmm == 0:
+    n_mm = len(mm_indices)
+    if n_mm == 0:
         return np.zeros((0, 3), dtype=float)
 
     mm_charges = _state["charges"][mm_indices]
-    mm_coords_bohr = _state["positions_ang"][mm_indices] / BOHR_IN_ANGSTROM
+    mm_coords_bohr = np.array(_state["positions_ang"][mm_indices] / BOHR_IN_ANGSTROM)
 
-    # Electronic field from QM electron density at MM sites,
-    # Force on each MM charge q:
-    # F_i,elec = q_i * E_elec(r_i)
-    # This function provides E_elec from the QM density matrix only.
-    efield_elec = compute_electric_field_values(
-        molecule,
-        basis,
-        np.ascontiguousarray(mm_coords_bohr, dtype=float),
-        np.ascontiguousarray(density_matrix, dtype=float),
-    )
+    comm = _state["scf_drv"].comm
+    rank = comm.Get_rank()
+    nodes = comm.Get_size()
+
+    # Parallelize electronic field computation across MPI ranks
+    ave, res = divmod(n_mm, nodes)
+    counts_n_mm = [ave + 1 if p < res else ave for p in range(nodes)]
+    start = sum(counts_n_mm[:rank])
+    end = start + counts_n_mm[rank]
+    local_mm_coords_bohr = mm_coords_bohr[start:end, :]
+
+    if local_mm_coords_bohr.shape[0] > 0:
+        efield_elec_local = compute_electric_field_values(
+            molecule, basis, local_mm_coords_bohr, density_matrix)
+    else:
+        efield_elec_local = np.zeros((0, 3))
+
+    # Gather electronic fields from all ranks to every rank
+    efield_elec = np.concatenate(comm.allgather(efield_elec_local), axis=0)
+
     forces_elec = mm_charges[:, None] * efield_elec
 
     # Nuclear field from QM nuclei at MM sites:
