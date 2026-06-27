@@ -169,7 +169,8 @@ def _compute_mm_forces_au(mol: Molecule, basis, density_matrix: np.ndarray) -> n
     # F_i,nuc = q_i * E_nuc(r_i)
     qm_indices = _state["qm_indices"]
     qm_coords_bohr = _state["positions_ang"][qm_indices] / BOHR_IN_ANGSTROM
-    qm_nuc_charges = np.asarray([_state["atom_numbers"][i] for i in qm_indices], dtype=float)
+    # Use effective nuclear charges (necessary for ECP)
+    qm_nuc_charges = np.asarray(mol.get_effective_nuclear_charges(basis), dtype=float)
 
     dr = mm_coords_bohr[:, None, :] - qm_coords_bohr[None, :, :]
     r2 = np.einsum("mqi,mqi->mq", dr, dr)
