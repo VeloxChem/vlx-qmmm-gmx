@@ -159,25 +159,20 @@ def _compute_mm_forces_au(molecule: Molecule, basis, density_matrix: np.ndarray)
     end = start + counts_n_mm[rank]
     local_mm_coords_bohr = mm_coords_bohr[start:end, :]
 
+    # Electronic contribution to electric field at MM sites
     if local_mm_coords_bohr.shape[0] > 0:
         efield_elec_local = compute_electric_field_values(
             molecule, basis, local_mm_coords_bohr, density_matrix)
     else:
         efield_elec_local = np.zeros((0, 3))
 
-    # Gather electronic fields from all ranks to every rank
-    efield_elec = np.concatenate(comm.allgather(efield_elec_local), axis=0)
-
-    forces_elec = mm_charges[:, None] * efield_elec
-
-    # Nuclear field from QM nuclei at MM sites (parallelized over MM sites):
+    # Nuclear contribution to electric field at MM sites
     # E_nuc(r_i) = sum_A Z_A * (r_i - R_A) / |r_i - R_A|^3
     # F_i,nuc = q_i * E_nuc(r_i)
     qm_indices = _state["qm_indices"]
     qm_coords_bohr = _state["positions_ang"][qm_indices] / BOHR_IN_ANGSTROM
     # Use effective nuclear charges (necessary for ECP)
     qm_nuc_charges = np.asarray(molecule.get_effective_nuclear_charges(basis), dtype=float)
-
     efield_nuc_local = np.zeros((counts_n_mm[rank], 3), dtype=float)
     for idx in range(len(qm_nuc_charges)):
         rvec = local_mm_coords_bohr - qm_coords_bohr[idx]
@@ -186,12 +181,13 @@ def _compute_mm_forces_au(molecule: Molecule, basis, density_matrix: np.ndarray)
         np.divide(1.0, np.sqrt(r2) * r2, out=inv_r3, where=(r2 > 1.0e-20))
         efield_nuc_local += qm_nuc_charges[idx] * inv_r3[:, None] * rvec
 
-    efield_nuc = np.concatenate(comm.allgather(efield_nuc_local), axis=0)
-    forces_nuc = mm_charges[:, None] * efield_nuc
+    # Gather combined (electronic + nuclear) fields from all ranks to every rank
+    efield = np.concatenate(comm.allgather(efield_elec_local + efield_nuc_local), axis=0)
 
-    # Total MM force from electrostatic embedding:
-    # F_i^MM = F_i,elec + F_i,nuc
-    return forces_elec + forces_nuc
+    # Total MM forces
+    forces = mm_charges[:, None] * efield
+
+    return forces
 
 
 def init_qm_calculator(positions: List[List[float]],
