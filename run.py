@@ -75,6 +75,7 @@ _state = {
     "qm_multiplicity": 1,  # QM spin multiplicity
     "scf_drv": None,       # VeloxChem SCF driver
     "step": 0,             # MD step counter (for optional logging/debug)
+    "mpi_initialized_here": False, # True when this module owns MPI finalization
 }
 
 # Unit conversions
@@ -232,6 +233,7 @@ def init_qm_calculator(positions: List[List[float]],
         # No MPI communicator passed: initialize MPI as needed
         if not MPI.Is_initialized():
             MPI.Init()
+            _state["mpi_initialized_here"] = True
         comm = MPI.COMM_WORLD
 
     if use_restricted:
@@ -365,3 +367,8 @@ def finalize_qm_calculator():
     _state["mm_indices"] = []
     _state["link_indices"] = []
     _state["scf_drv"] = None
+
+    if (_state["mpi_initialized_here"] and
+            MPI.Is_initialized() and not MPI.Is_finalized()):
+        MPI.Finalize()
+        _state["mpi_initialized_here"] = False
