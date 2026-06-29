@@ -51,6 +51,7 @@ from veloxchem.veloxchemlib import bohr_in_angstrom, mpi_master, hartree_in_kjpe
 # User Settings
 # QM density functional (e.g., "b3lyp", "pbe0", etc., or None for Hartree-Fock)
 xcfun = None
+use_dispersion = False # flag for using DFT-D4 dispersion correction
 # QM basis set name
 basis_set = "sto-3g"
 # QM filename for checkpointing/restarting
@@ -289,6 +290,7 @@ def calculate_energy_and_forces():
     basis = MolecularBasis.read(molecule, basis_set, ostream=_state["scf_drv"].ostream)
 
     _state["scf_drv"].xcfun = xcfun
+    _state["scf_drv"].dispersion = use_dispersion
     _state["scf_drv"].max_iter = scf_max_iter
     _state["scf_drv"].conv_thresh = scf_conv_thresh
     _state["scf_drv"].restart = scf_restart
